@@ -133,7 +133,9 @@ RUN apt-get update && apt-get install -y \
       unzip
 
 # Installing OCaml needed to compile libdozenosconfig
-RUN curl https://raw.githubusercontent.com/ocaml/opam/master/shell/install.sh \
+# opam installer pinned to a commit (installs opam 2.6.1)
+ARG OPAM_INSTALL_REF=f7bfa69f04f187a335f07906657f8ae75bbdb0b7
+RUN curl https://raw.githubusercontent.com/ocaml/opam/${OPAM_INSTALL_REF}/shell/install.sh \
       --output /tmp/opam_install.sh --retry 10 --retry-delay 5 && \
     sed -i 's/read_tty BINDIR/BINDIR=""/' /tmp/opam_install.sh && sh /tmp/opam_install.sh && \
     opam init --root=/opt/opam --comp=${OCAML_VERSION} --disable-sandboxing --no-setup \
@@ -158,11 +160,12 @@ RUN eval $(opam env --root=/opt/opam --set-root) && opam install -y \
 RUN apt-get update && apt-get install -y \
       zlib1g-dev
 
-# Install open-vmdk
-RUN wget -O /tmp/open-vmdk-master.zip https://github.com/vmware/open-vmdk/archive/master.zip && \
-    unzip -d /tmp/ /tmp/open-vmdk-master.zip && \
-    cd /tmp/open-vmdk-master/ && make && make install && \
-    cd /tmp && rm -rf /tmp/open-vmdk-master/ && rm /tmp/open-vmdk-master.zip
+# Install open-vmdk, pinned to a commit
+ARG OPEN_VMDK_REF=ff5c5fb312478902d6ab620edc7260ed539b3130
+RUN wget -O /tmp/open-vmdk.zip https://github.com/vmware/open-vmdk/archive/${OPEN_VMDK_REF}.zip && \
+    unzip -d /tmp/ /tmp/open-vmdk.zip && \
+    cd /tmp/open-vmdk-*/ && make && make install && \
+    cd /tmp && rm -rf /tmp/open-vmdk-*/ && rm /tmp/open-vmdk.zip
 
 # Packages need for build live-build
 RUN apt-get update && apt-get install -y \
@@ -248,11 +251,19 @@ RUN pip --no-cache --no-cache-dir install --break-system-packages \
       whois \
       python3-cracklib
 
-# Go required for telegraf and prometheus exporters build
-RUN GO_VERSION_INSTALL="1.23.2" ; \
-    wget -O /tmp/go${GO_VERSION_INSTALL}.linux-amd64.tar.gz https://go.dev/dl/go${GO_VERSION_INSTALL}.linux-$(dpkg-architecture -qDEB_HOST_ARCH).tar.gz ; \
-    tar -C /opt -xzf /tmp/go*.tar.gz && \
-    rm /tmp/go*.tar.gz
+# Go required for telegraf, podman and prometheus exporters build.
+# Must be >= the highest "go" directive in their go.mod (podman v5.8.8: 1.26.0)
+RUN GO_VERSION_INSTALL="1.26.11" ; \
+    GO_ARCH="$(dpkg-architecture -qDEB_HOST_ARCH)" ; \
+    case "${GO_ARCH}" in \
+      amd64) GO_SHA256="9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec" ;; \
+      arm64) GO_SHA256="6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e" ;; \
+      *) echo "E: no Go checksum for ${GO_ARCH}" >&2 ; exit 1 ;; \
+    esac ; \
+    wget -O /tmp/go.tar.gz https://go.dev/dl/go${GO_VERSION_INSTALL}.linux-${GO_ARCH}.tar.gz && \
+    echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum -c - && \
+    tar -C /opt -xzf /tmp/go.tar.gz && \
+    rm /tmp/go.tar.gz
 ENV PATH="/opt/go/bin:${PATH}"
 RUN echo "export PATH=/opt/go/bin:$PATH" >> /etc/bash.bashrc
 
