@@ -149,6 +149,8 @@ SB_DOZENOS_CA = 'DozenOS Networks Secure Boot CA'
 SB_DOZENOS_SIGNER = 'DozenOS Networks Secure Boot Signer 2025 - linux'
 # Expected CA of the GRUB signature, GRUB comes signed from Debian
 SB_DEBIAN_CA = 'Debian Secure Boot CA'
+# Where an installed system mounts its EFI System Partitions, RAID-1 has two
+ESP_MOUNTPOINTS = ['/boot/efi', '/boot/efi2']
 
 # Map QEMU arch
 QEMU_CONFIG = {
@@ -1102,6 +1104,25 @@ def verify_bootup_scripts(c, log):
     log.info('Both bootup hook scripts are usable, nothing was miss-copied')
 
 
+def verify_esp_debian_stub(c, log):
+    """ Debian's signed GRUB has /EFI/debian built in as prefix. Without a
+        grub.cfg there it searches all drives for /.disk/info and boots an
+        attached install medium (T9923). Every ESP must carry a copy of the
+        DozenOS stub there. """
+    for mountpoint in ESP_MOUNTPOINTS:
+        tmp = get_cmd_output(c, f'findmnt --noheadings --output FSTYPE {mountpoint}')
+        if tmp != 'vfat':
+            if mountpoint == ESP_MOUNTPOINTS[0]:
+                raise Exception(f'EFI System Partition is not mounted at {mountpoint}: {tmp!r}')
+            continue
+        log.info(f'Verify {mountpoint}/EFI/debian/grub.cfg matches the DozenOS stub')
+        tmp = get_cmd_output(c, f'cmp {mountpoint}/EFI/DozenOS/grub.cfg '
+                                f'{mountpoint}/EFI/debian/grub.cfg && echo OK || echo NO')
+        if tmp != 'OK':
+            raise Exception(f'{mountpoint}/EFI/debian/grub.cfg is missing or '
+                            f'differs from EFI/DozenOS/grub.cfg: {tmp!r}')
+
+
 def verify_eth_mac_mapping(c, log, count=8):
     """ NICs are attached with a mix of drivers (see get_qemu_cmd()) to cover
         different naming schemes. Regardless of driver, udev must always
@@ -1350,6 +1371,29 @@ def _running_image(c):
         raise Exception(f'Expected exactly one running image, got {running}')
     return running[0]
 
+# T9403: /config entries that must keep owner, group and mode across "add system image"
+OWNERSHIP_TEST_DIR = '/config/test-ownership'
+OWNERSHIP_TEST_SETUP = ' && '.join([
+    f'install -d -o 4000 -g 4000 -m 2750 {OWNERSHIP_TEST_DIR}',
+    f'install -o 4000 -g 4000 -m 644 /dev/null {OWNERSHIP_TEST_DIR}/pid',
+    f'install -o 1003 -g 100 -m 640 /dev/null {OWNERSHIP_TEST_DIR}/group',
+    f'install -o 0 -g 100 -m 2755 /dev/null {OWNERSHIP_TEST_DIR}/setgid',
+    f'install -o _kea -g _kea -m 640 /dev/null {OWNERSHIP_TEST_DIR}/system-account',
+    f'ln -s pid {OWNERSHIP_TEST_DIR}/link',
+    f'chown -h 4000:4000 {OWNERSHIP_TEST_DIR}/link',
+])
+
+def _config_ownership(c):
+    """ Return the 'uid:gid mode name' lines of the ownership test entries """
+    c.sendline(f'sudo find {OWNERSHIP_TEST_DIR} -printf "OWN %U:%G %m %p\\n" | sort')
+    c.expect(op_mode_prompt)
+    lines = ansi_escape.sub('', c.before.decode(errors='replace')).splitlines()
+    # the echoed command holds the format string, not digits
+    entries = [line.strip() for line in lines if re.match(r'OWN \d+:\d+ \d+ /', line.strip())]
+    if len(entries) != 6:
+        raise Exception(f'Expected 6 ownership test entries, got {entries}')
+    return entries
+
 def _image_update_cli_sequence(c, log, new_image_name, server_bind_host='127.0.0.1', use_vrf=False,
                                boot_test=False):
     """One add-system-image/delete cycle for nested ISO over HTTP (optional Linux VRF + DozenOS vrf arg).
@@ -1359,6 +1403,11 @@ def _image_update_cli_sequence(c, log, new_image_name, server_bind_host='127.0.0
     if boot_test:
         previous_image = _running_image(c)
         log.info(f'Currently running image: {previous_image}')
+
+        log.info('Create /config entries owned by other users (T9403)')
+        c.sendline(f"sudo sh -c '{OWNERSHIP_TEST_SETUP}'")
+        c.expect(op_mode_prompt)
+        expected_ownership = _config_ownership(c)
 
     vrf_exec = ''
     if use_vrf:
@@ -1449,6 +1498,12 @@ def _image_update_cli_sequence(c, log, new_image_name, server_bind_host='127.0.0
             raise Exception(f'Did not boot into upgraded image {new_image_name!r}')
         log.info(f'Booted into upgraded image {new_image_name}')
 
+        ownership = _config_ownership(c)
+        if ownership != expected_ownership:
+            raise Exception('Ownership in /config changed by the upgrade: '
+                            f'expected {expected_ownership}, got {ownership}')
+        log.info('Ownership in /config preserved by the upgrade')
+
         # The running image cannot be deleted - boot the original one again
         log.info(f'Restoring {previous_image} as default boot image')
         c.sendline(f'set system image default-boot {previous_image}')
@@ -1459,6 +1514,9 @@ def _image_update_cli_sequence(c, log, new_image_name, server_bind_host='127.0.0
         loginVM(c, log)
         if _running_image(c) != previous_image:
             raise Exception(f'Did not boot back into image {previous_image!r}')
+
+        c.sendline(f'sudo rm -rf {OWNERSHIP_TEST_DIR}')
+        c.expect(op_mode_prompt)
 
     c.sendline(f'TERM=dumb delete system image {new_image_name}')
     deadline = time.time() + timeout
@@ -1826,9 +1884,15 @@ try:
     #################################################
     # Removing CD installation media
     #################################################
-    time.sleep(2)
-    log.info('eject installation media')
-    os.system(f'echo "eject -f drive-cd1" | socat - unix-connect:/tmp/qemu-monitor-socket-{args.disk}')
+    def eject_installation_media():
+        log.info('eject installation media')
+        os.system(f'echo "eject -f drive-cd1" | socat - unix-connect:/tmp/qemu-monitor-socket-{args.disk}')
+
+    # On UEFI the ISO stays attached for the first boot: the installed GRUB
+    # must not pick up the medium's menu (T9923).
+    if not args.uefi:
+        time.sleep(2)
+        eject_installation_media()
 
     #################################################
     # Booting installed system
@@ -1839,9 +1903,22 @@ try:
     #################################################
     # Logging into DozenOS system
     #################################################
-    waitForLogin(c, log)
+    if args.uefi and args.iso:
+        # Menu entries are drawn before the countdown
+        if c.expect([rb'Live system \(dozenos', b'The highlighted entry will be '
+                     b'executed automatically in'], timeout=60) == 0:
+            raise Exception('Installed system booted the GRUB menu of the '
+                            'attached installation media')
+        c.sendline('')
+    else:
+        waitForLogin(c, log)
     loginVM(c, log)
     time_installed = time.monotonic()
+
+    if args.uefi:
+        if args.iso:
+            eject_installation_media()
+        verify_esp_debian_stub(c, log)
 
     #################################################
     # Bootup hook scripts must be usable on a plain installed system
@@ -2415,7 +2492,7 @@ try:
         c.expect(op_mode_prompt)
 
         if args.uefi:
-            for mountpoint in ['/boot/efi', '/boot/efi2']:
+            for mountpoint in ESP_MOUNTPOINTS:
                 log.info(f'Verify EFI System Partition is mounted read-only at {mountpoint}')
                 c.sendline(f'findmnt --noheadings --output FSTYPE,OPTIONS {mountpoint}')
                 c.expect(r'vfat\s+ro,')
